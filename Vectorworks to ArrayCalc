@@ -12,12 +12,22 @@ AUTHOR_NAME = 'Custom Vectorworks Exporter'
 COMMENTS = 'Exported from Vectorworks 3D Polygon Tool to ArrayCalc .dbacv'
 
 DEFAULT_LISTENER_HEIGHT = 1.7
-# ArrayCalc's Type column is the RoomObject PlaneType attribute.
-# 1 is Listening: an import of this exporter showed Type "Listening", and a
-# round trip through ArrayCalc keeps a custom listener height only on type 1.
-# Obstacle and Structure are real ArrayCalc type names, but no verified .dbacv
-# value maps to them (2 and 4 are only inferred). Those choices are not offered.
-PLANE_TYPE = 1  # Listening
+# ArrayCalc writes this listener height on planes that are not Listening.
+# A round trip kept a custom height only for PlaneType 1, and reset type 2 to 0.01.
+NON_LISTENING_HEIGHT = 0.01
+# (label, PlaneType, listener height is used)
+# 1 Listening: verified by an import of this exporter (Type column "Listening")
+# and by ArrayCalc keeping a custom listener height only for this code.
+# 2 Obstacle: inferred. A real ArrayCalc venue uses 2 for ceilings, rails and
+# bridges; the reverse-engineering notes call that "surface / obstacle".
+# 4 Structure: inferred. The same venue uses 4 for STAGE and proscenium objects.
+# d&b describes a permanent stage as a Structure element. Code 3 exists but has
+# no known name, so it is not used.
+PLANE_TYPES = (
+    ('Listening', 1, True),
+    ('Obstacle', 2, False),
+    ('Structure', 4, False),
+)
 
 DEFAULT_PRINT_COLOR = 4294945280
 
@@ -56,10 +66,13 @@ ID_FOLDER_LABEL = 14
 ID_FOLDER = 15
 ID_BROWSE = 16
 ID_NOTE = 17
+ID_TYPE_LABEL = 18
+ID_TYPE = 19
 
 SETTINGS_CATEGORY = 'VWArrayCalcExport'
 SETTING_HEIGHT = 'ListenerHeight'
 SETTING_FOLDER = 'ExportFolder'
+SETTING_TYPE = 'PlaneType'
 
 INVALID_FILENAME_CHARS = set('\\/:*?"<>|')
 WINDOWS_RESERVED_NAMES = {
@@ -77,6 +90,7 @@ non_polygon_reasons = []
 incomplete_reasons = []
 
 g_listener_height = DEFAULT_LISTENER_HEIGHT
+g_plane_type = 1
 g_export_stamp = ''
 g_surface_name = ''
 
@@ -447,24 +461,71 @@ def default_name_for(handles):
             return sanitized
     return 'Plane_{}'.format(g_export_stamp)
 
+def plane_type_index_for_label(label):
+    for index, entry in enumerate(PLANE_TYPES):
+        if entry[0] == label:
+            return index
+    return 0
+
+def plane_type_label(code):
+    for label, value, _uses_height in PLANE_TYPES:
+        if value == code:
+            return label
+    return str(code)
+
+def read_selected_type_index(dialog, fallback):
+    try:
+        result = vs.GetSelectedChoiceInfo(dialog, ID_TYPE, 0)
+    except:
+        return fallback
+    index = None
+    if isinstance(result, tuple):
+        if len(result) >= 1 and isinstance(result[0], int) and not isinstance(result[0], bool):
+            index = result[0]
+        elif len(result) >= 2 and isinstance(result[1], int) and not isinstance(result[1], bool):
+            index = result[1]
+    elif isinstance(result, int) and not isinstance(result, bool):
+        index = result
+    if index is None or index < 0 or index >= len(PLANE_TYPES):
+        return fallback
+    return index
+
+def set_height_field_enabled(dialog, type_index):
+    uses_height = PLANE_TYPES[type_index][2]
+    try:
+        vs.EnableItem(dialog, ID_HEIGHT_LABEL, uses_height)
+        vs.EnableItem(dialog, ID_HEIGHT, uses_height)
+    except:
+        return
+
 def ask_export_options(default_name):
     saved_height = load_saved_setting(SETTING_HEIGHT, str(DEFAULT_LISTENER_HEIGHT))
     saved_folder = load_saved_setting(SETTING_FOLDER, '')
+    saved_type = load_saved_setting(SETTING_TYPE, 'Listening')
     state = {
         'dialog': 0,
         'default_name': default_name,
         'height_text': saved_height,
         'name_text': default_name,
         'browsed_folder': saved_folder,
+        'type_index': plane_type_index_for_label(saved_type),
         'accepted': None,
     }
 
     def handler(item, data):
         dialog = state['dialog']
         if item == DIALOG_SETUP:
+            for index, entry in enumerate(PLANE_TYPES):
+                vs.AddChoice(dialog, ID_TYPE, entry[0], index)
+            vs.SelectChoice(dialog, ID_TYPE, state['type_index'], True)
             vs.SetItemText(dialog, ID_HEIGHT, state['height_text'])
             vs.SetItemText(dialog, ID_NAME, state['name_text'])
             vs.SetItemText(dialog, ID_FOLDER, state['browsed_folder'])
+            set_height_field_enabled(dialog, state['type_index'])
+            return item
+        if item == ID_TYPE:
+            state['type_index'] = read_selected_type_index(dialog, state['type_index'])
+            set_height_field_enabled(dialog, state['type_index'])
             return item
         if item == ID_BROWSE:
             folder = ask_folder()
@@ -478,6 +539,8 @@ def ask_export_options(default_name):
         if item != DIALOG_OK:
             return item
 
+        type_index = read_selected_type_index(dialog, state['type_index'])
+        label, code, uses_height = PLANE_TYPES[type_index]
         height_text = get_dialog_text(dialog, ID_HEIGHT)
         name_text = get_dialog_text(dialog, ID_NAME)
         folder_text = get_dialog_text(dialog, ID_FOLDER)
@@ -495,14 +558,18 @@ def ask_export_options(default_name):
         if action not in ('ok', 'continue'):
             state['browsed_folder'] = folder
             return ID_FOLDER
-        state['accepted'] = (height, name, folder)
+        export_height = height if uses_height else NON_LISTENING_HEIGHT
+        state['accepted'] = (export_height, name, folder, code)
         save_saved_setting(SETTING_HEIGHT, fmt(height))
         save_saved_setting(SETTING_FOLDER, folder)
+        save_saved_setting(SETTING_TYPE, label)
         return DIALOG_OK
 
     try:
         dialog = vs.CreateLayout('Export to ArrayCalc', False, 'OK', 'Cancel')
         state['dialog'] = dialog
+        vs.CreateStaticText(dialog, ID_TYPE_LABEL, 'Plane type', 24)
+        vs.CreatePullDownMenu(dialog, ID_TYPE, 24)
         vs.CreateStaticText(dialog, ID_HEIGHT_LABEL, 'Listening height', 24)
         vs.CreateEditText(dialog, ID_HEIGHT, state['height_text'], 32)
         vs.CreateStaticText(dialog, ID_NAME_LABEL, 'Name', 24)
@@ -516,7 +583,9 @@ def ask_export_options(default_name):
             'Non-ASCII paths can fail in ArrayCalc, especially on macOS.',
             64
         )
-        vs.SetFirstLayoutItem(dialog, ID_HEIGHT_LABEL)
+        vs.SetFirstLayoutItem(dialog, ID_TYPE_LABEL)
+        vs.SetBelowItem(dialog, ID_TYPE_LABEL, ID_TYPE, 0, 0)
+        vs.SetBelowItem(dialog, ID_TYPE, ID_HEIGHT_LABEL, 0, 0)
         vs.SetBelowItem(dialog, ID_HEIGHT_LABEL, ID_HEIGHT, 0, 0)
         vs.SetBelowItem(dialog, ID_HEIGHT, ID_NAME_LABEL, 0, 0)
         vs.SetBelowItem(dialog, ID_NAME_LABEL, ID_NAME, 0, 0)
@@ -579,6 +648,7 @@ def debug_report_lines():
         'Triangles built: {}'.format(triangles_built),
         'Triangles exported: {}'.format(len(collected)),
         'Listening Height: {}'.format(g_listener_height),
+        'Plane type: {} ({})'.format(plane_type_label(g_plane_type), g_plane_type),
         'Export stamp: {}'.format(g_export_stamp),
         'Surface name: {}'.format(g_surface_name),
     ]
@@ -700,7 +770,7 @@ def triangle_to_xml(name, tri, color_value, order_index):
             <P2 x="{p2x}" y="{p2y}" z="{p2z}"/>
             <P3 x="{p3x}" y="{p3y}" z="{p3z}"/>
         </RoomObject>'''.format(
-        plane_type=PLANE_TYPE,
+        plane_type=g_plane_type,
         name=xml_attr(name),
         lh=fmt(g_listener_height),
         color=color_value,
@@ -743,7 +813,12 @@ def build_dbacv(triangles):
 '''.format(
         date=vs.Date(2, 0),
         author=escape(AUTHOR_NAME),
-        comments=escape(COMMENTS + ' | Name: ' + g_surface_name + ' | Export stamp: ' + g_export_stamp),
+        comments=escape(
+            COMMENTS
+            + ' | Name: ' + g_surface_name
+            + ' | PlaneType: ' + plane_type_label(g_plane_type) + ' (' + str(g_plane_type) + ')'
+            + ' | Export stamp: ' + g_export_stamp
+        ),
         room_objects='\n'.join(room_objects)
     )
 
@@ -827,7 +902,7 @@ def show_summary(save_path):
 
 def main():
     global collected, skipped, dropped_reasons, non_polygon_reasons, incomplete_reasons
-    global g_listener_height, g_export_stamp, g_surface_name
+    global g_listener_height, g_plane_type, g_export_stamp, g_surface_name
     global selected_total, selected_3d_polygons, skipped_total
     global triangles_built, triangles_exported, polygon_index, planes_exported
 
@@ -845,6 +920,7 @@ def main():
     planes_exported = 0
     polygon_index = 0
     g_surface_name = ''
+    g_plane_type = 1
 
     g_export_stamp = datetime.now().strftime('%H%M%S')
 
@@ -868,7 +944,7 @@ def main():
         options = ask_export_options(default_name)
         if options is None:
             return
-        g_listener_height, g_surface_name, folder = options
+        g_listener_height, g_surface_name, folder, g_plane_type = options
     else:
         g_surface_name = default_name
 
