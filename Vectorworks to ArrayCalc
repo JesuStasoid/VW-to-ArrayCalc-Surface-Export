@@ -16,13 +16,9 @@ DEFAULT_LISTENER_HEIGHT = 1.7
 # A round trip kept a custom height only for PlaneType 1, and reset type 2 to 0.01.
 NON_LISTENING_HEIGHT = 0.01
 # (label, PlaneType, listener height is used)
-# 1 Listening: verified by an import of this exporter (Type column "Listening")
-# and by ArrayCalc keeping a custom listener height only for this code.
-# 2 Obstacle: inferred. A real ArrayCalc venue uses 2 for ceilings, rails and
-# bridges; the reverse-engineering notes call that "surface / obstacle".
-# 4 Structure: inferred. The same venue uses 4 for STAGE and proscenium objects.
-# d&b describes a permanent stage as a Structure element. Code 3 exists but has
-# no known name, so it is not used.
+# Checked in ArrayCalc: Listening is 1, Obstacle is 2, Structure is 4.
+# Obstacle and Structure reset the listener height, which is expected.
+# Code 3 exists but has no known name, so it is not used.
 PLANE_TYPES = (
     ('Listening', 1, True),
     ('Obstacle', 2, False),

@@ -8,7 +8,7 @@
 1) Установка осуществляется путем вставки кода по следующему пути Tools -> Pluguins -> Pluguin Manager, вкладка Custom Pluguins ->Command, далее Edit Script, Language -> Python Script. Вставляем код и жмякаем оки.
    Папку экспорта больше не нужно создавать руками и не нужно прописывать в коде. Один диалог спрашивает Listening height, имя и папку. У папки есть поле и кнопка Browse (штатный GetFolder, и на Windows, и на macOS). Высота и папка запоминаются до следующего запуска. Отмена закрывает диалог: файла нет и окна с ошибкой нет.
    Если в папке или в имени файла есть кириллица или любые другие символы не из ASCII, по OK, до записи файла, появляется предупреждение: ArrayCalc, особенно на macOS, может не открыть такой файл. Можно поправить путь в том же диалоге или продолжить всё равно.
-   В том же диалоге выбирается тип плоскости: Listening, Obstacle или Structure. Для Listening высота слушателя активна и пишется в файл. Для Obstacle и Structure поле высоты гаснет: у этих плоскостей слушателей нет, и в файл пишется 0.01, как это делает сам ArrayCalc. Тип запоминается вместе с высотой и папкой. Listening — это PlaneType 1, это проверено импортом. Obstacle (2) и Structure (4) — лучшее известное соответствие по реальному файлу ArrayCalc, но эти два числа не подтверждены подписью в интерфейсе ArrayCalc.
+   В том же диалоге выбирается тип плоскости: Listening, Obstacle или Structure. Для Listening высота слушателя активна и пишется в файл. Для Obstacle и Structure поле высоты гаснет: у этих плоскостей слушателей нет, и в файл пишется 0.01, как это делает сам ArrayCalc. Тип запоминается вместе с высотой и папкой. В ArrayCalc это проверено: Listening — PlaneType 1, Obstacle — 2, Structure — 4.
   Далее понадобится вытащить кнопку вызова скрипта в удобное место. Предлагаю: Tools -> Workspace -> Edit current Workspace. Слева в Commands можно вбить твое имя плагина. Справа раскрываем список, например Tools и переносим плагин в удобное место в списке. Как ты теперь догадался, после сохранения быстрый вызов срипта доступен прямо в выпадающем списке Tools. 
 
 3) Особенности экспортируемых объектов. Данная версия рассчитана на работу с 3D Polygon объектами ТОЛЬКО. Взял я это из своего опыта работы с вектором в подготовительном процессе для ArrayCalc. Обычно я брал 3d poly и обрисовывал нужные мне плоскости в ихначальной модели на новом слое/классе. Далее выгонял эти объекты в скетчап, ну и дальше сам знаешь. 
@@ -37,11 +37,11 @@ ArrayCalc's Type column is the `PlaneType` attribute on every `RoomObject`:
 
 | Dialog | PlaneType | Status |
 | --- | --- | --- |
-| Listening | 1 | Verified. An import of this exporter showed Type "Listening", and ArrayCalc keeps a custom listener height only for this code. |
-| Obstacle | 2 | Inferred. In a real ArrayCalc venue, ceilings, rails and bridges are type 2. The notes on that file call it surface / obstacle. |
-| Structure | 4 | Inferred. The same venue uses type 4 for `STAGE` and proscenium objects, and d&b describes a permanent stage as a Structure element. |
+| Listening | 1 | Verified in ArrayCalc. An import showed Type "Listening", and a custom listener height is kept. |
+| Obstacle | 2 | Verified in ArrayCalc. The Type column shows Obstacle, and the listener height is reset, which is expected because these planes have no listeners. |
+| Structure | 4 | Verified in ArrayCalc. The Type column shows Structure, and the listener height is reset for the same reason. |
 
-Code 3 is a real type whose name is still unknown, so it is not used. ArrayCalc has not been checked to confirm that 2 and 4 display as the words Obstacle and Structure.
+Code 3 is a real type whose name is still unknown, so it is not used.
 
 The closing count uses the visible selection, criteria `((VSEL=TRUE))`. `SEL=TRUE` also returns objects that stay selected inside groups and symbols while the Object Info palette does not show them. That is why a run of 20 visible polygons could report hundreds of dropped planes. The summary is now:
 
