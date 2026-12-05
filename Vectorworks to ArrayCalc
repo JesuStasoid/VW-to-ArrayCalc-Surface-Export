@@ -12,6 +12,11 @@ AUTHOR_NAME = 'Custom Vectorworks Exporter'
 COMMENTS = 'Exported from Vectorworks 3D Polygon Tool to ArrayCalc .dbacv'
 
 DEFAULT_LISTENER_HEIGHT = 1.7
+# ArrayCalc's Type column is the RoomObject PlaneType attribute.
+# 1 is Listening: an import of this exporter showed Type "Listening", and a
+# round trip through ArrayCalc keeps a custom listener height only on type 1.
+# Obstacle and Structure are real ArrayCalc type names, but no verified .dbacv
+# value maps to them (2 and 4 are only inferred). Those choices are not offered.
 PLANE_TYPE = 1  # Listening
 
 DEFAULT_PRINT_COLOR = 4294945280
@@ -23,13 +28,38 @@ EPS_3D = 1e-9
 AREA_EPS = 1e-16
 
 # Detailed counters stay in the final dialog only when this is True.
-# The normal dialog is a short count of exported and dropped planes.
+# The normal dialog counts the visible selection only.
 DEBUG_EXPORT = False
 SUMMARY_REASON_LIMIT = 8
 FILENAME_LIMIT = 100
+# CreateEditText / GetItemText only return this many characters.
+DIALOG_TEXT_LIMIT = 255
+
+# SEL=TRUE also matches objects left selected inside groups and symbols, even
+# when they are not visible and the Object Info palette does not count them.
+# VSEL is the visible selection, which is the set that palette counts.
+VISIBLE_SELECTION = '((VSEL=TRUE))'
 
 # GetFolder: 0 means the user confirmed a folder, -1 means Cancel.
 FOLDER_OK = 0
+
+# Modern dialog events and control ids. OK is 1 and Cancel is 2.
+# Control ids stay under 500; the layout manager uses the range above that.
+DIALOG_SETUP = 12255
+DIALOG_OK = 1
+DIALOG_CANCEL = 2
+ID_HEIGHT_LABEL = 10
+ID_HEIGHT = 11
+ID_NAME_LABEL = 12
+ID_NAME = 13
+ID_FOLDER_LABEL = 14
+ID_FOLDER = 15
+ID_BROWSE = 16
+ID_NOTE = 17
+
+SETTINGS_CATEGORY = 'VWArrayCalcExport'
+SETTING_HEIGHT = 'ListenerHeight'
+SETTING_FOLDER = 'ExportFolder'
 
 INVALID_FILENAME_CHARS = set('\\/:*?"<>|')
 WINDOWS_RESERVED_NAMES = {
@@ -38,12 +68,12 @@ WINDOWS_RESERVED_NAMES = {
     'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
 }
 
-NAME_PROMPT = 'Name for the file and the planes in ArrayCalc'
 FOLDER_PROMPT = 'Choose a folder for the .dbacv export'
 
 collected = []
 skipped = []
 dropped_reasons = []
+non_polygon_reasons = []
 incomplete_reasons = []
 
 g_listener_height = DEFAULT_LISTENER_HEIGHT
@@ -211,21 +241,6 @@ def to_python_folder(path):
         return str(posix)
     return text
 
-def dialog_was_cancelled():
-    try:
-        return bool(vs.DidCancel())
-    except:
-        return False
-
-def ask_string(prompt, default):
-    value = vs.StrDialog(prompt, default)
-    # DidCancel is the documented signal. None is what Cancel returned on the
-    # Vectorworks versions this script was originally run on. A blank field
-    # confirmed with OK is '', with DidCancel false, and means "use the default".
-    if value is None or dialog_was_cancelled():
-        return None
-    return value
-
 def unpack_folder_result(result):
     if isinstance(result, tuple) and len(result) >= 2:
         status = result[0]
@@ -328,85 +343,226 @@ def confirm_non_ascii_path(folder, file_name):
         return 'name'
     return retry
 
-def ask_surface_name(default_name):
-    value = ask_string(NAME_PROMPT, default_name)
-    if value is None:
-        return None
-    chosen = sanitize_filename(value.strip())
-    if chosen == '':
-        chosen = sanitize_filename(default_name)
-    if chosen == '':
-        chosen = 'Plane_{}'.format(g_export_stamp)
-    return chosen
+def load_saved_setting(setting, default):
+    try:
+        result = vs.GetSavedSetting(SETTINGS_CATEGORY, setting)
+    except:
+        return default
+    ok = False
+    value = ''
+    if isinstance(result, tuple) and len(result) >= 2:
+        ok = bool(result[0])
+        value = result[1]
+    elif isinstance(result, str):
+        ok = True
+        value = result
+    if not ok or value is None:
+        return default
+    text = str(value).strip()
+    if text == '':
+        return default
+    return text
 
-def ask_export_destination(default_name):
-    name = ask_surface_name(default_name)
-    if name is None:
-        return None
+def save_saved_setting(setting, value):
+    try:
+        vs.SetSavedSetting(SETTINGS_CATEGORY, setting, str(value))
+    except:
+        return
 
-    folder = None
-    while True:
-        if folder is None:
-            folder = ask_folder()
-            if folder is None:
-                return None
-        action = confirm_non_ascii_path(folder, name)
-        if action in ('ok', 'continue'):
-            return folder, name
-        if action == 'name':
-            renamed = ask_surface_name(name)
-            if renamed is None:
-                return None
-            name = renamed
-            continue
-        folder = None
+def get_dialog_text(dialog, item):
+    try:
+        result = vs.GetItemText(dialog, item)
+    except:
+        return ''
+    if result is None:
+        return ''
+    if isinstance(result, tuple):
+        if len(result) >= 2 and result[1] is not None:
+            return str(result[1])
+        if len(result) == 1 and result[0] is not None:
+            return str(result[0])
+        return ''
+    return str(result)
 
-def propose_default_name():
-    names = []
+def resolve_folder_text(field_text, browsed):
+    # Edit fields return at most 255 characters. Browse keeps the full path,
+    # and a field that is only the truncated prefix of that path still means
+    # the full path. A shorter edit of a normal path is used as typed.
+    field = '' if field_text is None else str(field_text).strip()
+    full = '' if browsed is None else str(browsed).strip()
+    if field == full:
+        return to_python_folder(full)
+    truncated = (
+        full
+        and field
+        and len(full) > DIALOG_TEXT_LIMIT
+        and len(field) >= DIALOG_TEXT_LIMIT - 1
+        and full.startswith(field)
+    )
+    if truncated:
+        return to_python_folder(full)
+    return to_python_folder(field)
+
+def choice_from_fields(height_text, name_text, folder_text, default_name, browsed_folder):
+    height = parse_height('' if height_text is None else str(height_text))
+    if height <= 0:
+        height = DEFAULT_LISTENER_HEIGHT
+    name = sanitize_filename('' if name_text is None else str(name_text).strip())
+    if name == '':
+        name = sanitize_filename(default_name)
+    if name == '':
+        name = 'Plane_{}'.format(g_export_stamp)
+    folder = resolve_folder_text(folder_text, browsed_folder)
+    return height, name, folder
+
+def collect_visible_selection():
+    handles = []
 
     def _collect(h):
-        if vs.GetTypeN(h) == TYPE_3D_POLYGON:
+        # 0 and None are nil handles in Vectorworks, not objects.
+        if h is None:
+            return
+        try:
+            if h == 0:
+                return
+        except Exception:
+            pass
+        handles.append(h)
+
+    vs.ForEachObject(_collect, VISIBLE_SELECTION)
+    return handles
+
+def default_name_for(handles):
+    names = []
+    for h in handles:
+        try:
+            is_polygon = vs.GetTypeN(h) == TYPE_3D_POLYGON
+        except:
+            continue
+        if is_polygon:
             names.append(raw_object_name(h))
-
-    vs.ForEachObject(_collect, "(SEL=TRUE)")
-
     if len(names) == 1:
         sanitized = sanitize_filename(names[0])
         if sanitized:
-            return sanitized, 1
+            return sanitized
+    return 'Plane_{}'.format(g_export_stamp)
 
-    return 'Plane_{}'.format(g_export_stamp), len(names)
+def ask_export_options(default_name):
+    saved_height = load_saved_setting(SETTING_HEIGHT, str(DEFAULT_LISTENER_HEIGHT))
+    saved_folder = load_saved_setting(SETTING_FOLDER, '')
+    state = {
+        'dialog': 0,
+        'default_name': default_name,
+        'height_text': saved_height,
+        'name_text': default_name,
+        'browsed_folder': saved_folder,
+        'accepted': None,
+    }
 
-def format_export_summary(planes_ok, planes_dropped, dropped, incomplete, save_path, debug_lines):
-    if planes_ok:
+    def handler(item, data):
+        dialog = state['dialog']
+        if item == DIALOG_SETUP:
+            vs.SetItemText(dialog, ID_HEIGHT, state['height_text'])
+            vs.SetItemText(dialog, ID_NAME, state['name_text'])
+            vs.SetItemText(dialog, ID_FOLDER, state['browsed_folder'])
+            return item
+        if item == ID_BROWSE:
+            folder = ask_folder()
+            if folder:
+                state['browsed_folder'] = folder
+                vs.SetItemText(dialog, ID_FOLDER, folder)
+            return item
+        if item == DIALOG_CANCEL:
+            state['accepted'] = None
+            return DIALOG_CANCEL
+        if item != DIALOG_OK:
+            return item
+
+        height_text = get_dialog_text(dialog, ID_HEIGHT)
+        name_text = get_dialog_text(dialog, ID_NAME)
+        folder_text = get_dialog_text(dialog, ID_FOLDER)
+        height, name, folder = choice_from_fields(
+            height_text,
+            name_text,
+            folder_text,
+            state['default_name'],
+            state['browsed_folder']
+        )
+        if folder == '':
+            vs.AlrtDialog('Choose a folder.')
+            return ID_FOLDER
+        action = confirm_non_ascii_path(folder, name)
+        if action not in ('ok', 'continue'):
+            state['browsed_folder'] = folder
+            return ID_FOLDER
+        state['accepted'] = (height, name, folder)
+        save_saved_setting(SETTING_HEIGHT, fmt(height))
+        save_saved_setting(SETTING_FOLDER, folder)
+        return DIALOG_OK
+
+    try:
+        dialog = vs.CreateLayout('Export to ArrayCalc', False, 'OK', 'Cancel')
+        state['dialog'] = dialog
+        vs.CreateStaticText(dialog, ID_HEIGHT_LABEL, 'Listening height', 24)
+        vs.CreateEditText(dialog, ID_HEIGHT, state['height_text'], 32)
+        vs.CreateStaticText(dialog, ID_NAME_LABEL, 'Name', 24)
+        vs.CreateEditText(dialog, ID_NAME, state['name_text'], 32)
+        vs.CreateStaticText(dialog, ID_FOLDER_LABEL, 'Save folder', 24)
+        vs.CreateEditText(dialog, ID_FOLDER, state['browsed_folder'], 32)
+        vs.CreatePushButton(dialog, ID_BROWSE, 'Browse')
+        vs.CreateStaticText(
+            dialog,
+            ID_NOTE,
+            'Non-ASCII paths can fail in ArrayCalc, especially on macOS.',
+            64
+        )
+        vs.SetFirstLayoutItem(dialog, ID_HEIGHT_LABEL)
+        vs.SetBelowItem(dialog, ID_HEIGHT_LABEL, ID_HEIGHT, 0, 0)
+        vs.SetBelowItem(dialog, ID_HEIGHT, ID_NAME_LABEL, 0, 0)
+        vs.SetBelowItem(dialog, ID_NAME_LABEL, ID_NAME, 0, 0)
+        vs.SetBelowItem(dialog, ID_NAME, ID_FOLDER_LABEL, 0, 0)
+        vs.SetBelowItem(dialog, ID_FOLDER_LABEL, ID_FOLDER, 0, 0)
+        vs.SetRightItem(dialog, ID_FOLDER, ID_BROWSE, 0, 0)
+        vs.SetBelowItem(dialog, ID_FOLDER, ID_NOTE, 0, 0)
+        closed = vs.RunLayoutDialog(dialog, handler)
+    except Exception as error:
+        vs.AlrtDialog('Could not open the export dialog.\n{}'.format(error))
+        return None
+
+    if closed != DIALOG_OK or state['accepted'] is None:
+        return None
+    return state['accepted']
+
+def append_reason_block(lines, title, reasons):
+    if not reasons:
+        return
+    lines.append('')
+    lines.append(title)
+    shown = [short_reason(reason) for reason in reasons[:SUMMARY_REASON_LIMIT]]
+    lines.extend(shown)
+    extra = len(reasons) - len(shown)
+    if extra > 0:
+        lines.append('... and {} more'.format(extra))
+
+def format_export_summary(polygons_selected, exported, skipped, non_polygons, incomplete, save_path, debug_lines):
+    if exported:
         lines = ['Export complete.']
     else:
         lines = ['Nothing exported.']
 
-    lines.append('Planes exported: {}'.format(planes_ok))
-    lines.append('Planes dropped: {}'.format(planes_dropped))
+    # Skipped counts visible 3D polygons that produced no triangles.
+    # Objects merely left selected inside a closed group are not in any of these numbers.
+    lines.append('3D polygons selected: {}'.format(polygons_selected))
+    lines.append('Exported: {}'.format(exported))
+    lines.append('Skipped: {}'.format(len(skipped)))
     if save_path:
         lines.append('File: {}'.format(save_path))
     if incomplete:
-        lines.append('Planes missing triangles: {}'.format(len(incomplete)))
+        lines.append('Incomplete: {}'.format(len(incomplete)))
 
-    if dropped:
-        lines.append('')
-        lines.append('Dropped:')
-        shown = [short_reason(reason) for reason in dropped[:SUMMARY_REASON_LIMIT]]
-        lines.extend(shown)
-        extra = len(dropped) - len(shown)
-        if extra > 0:
-            lines.append('... and {} more'.format(extra))
-
-    if incomplete:
-        lines.append('')
-        lines.append('Incomplete:')
-        shown = [short_reason(reason) for reason in incomplete[:SUMMARY_REASON_LIMIT]]
-        lines.extend(shown)
-        extra = len(incomplete) - len(shown)
-        if extra > 0:
-            lines.append('... and {} more'.format(extra))
+    append_reason_block(lines, 'Skipped:', skipped)
+    append_reason_block(lines, 'Not 3D polygons:', non_polygons)
+    append_reason_block(lines, 'Incomplete:', incomplete)
 
     if DEBUG_EXPORT and debug_lines:
         lines.append('')
@@ -600,30 +756,13 @@ def write_text_file(path, content):
 
     return path
 
-def ask_listener_height():
-    global g_listener_height
-
-    value = ask_string('Listening Height', str(DEFAULT_LISTENER_HEIGHT))
-    if value is None:
-        return False
-
-    g_listener_height = parse_height(value)
-    if g_listener_height <= 0:
-        g_listener_height = DEFAULT_LISTENER_HEIGHT
-
-    return True
-
-def count_selected_object(h):
-    global selected_total
-    selected_total += 1
-
 def process_object(h):
     global selected_3d_polygons, skipped_total, triangles_built, polygon_index, planes_exported
 
     if vs.GetTypeN(h) != TYPE_3D_POLYGON:
-        reason = '{}: not 3D Polygon'.format(get_name(h))
+        reason = '{}: not a 3D polygon'.format(get_name(h))
         skipped.append(reason)
-        dropped_reasons.append(reason)
+        non_polygon_reasons.append(reason)
         skipped_total += 1
         return
 
@@ -676,9 +815,10 @@ def process_object(h):
 
 def show_summary(save_path):
     message = format_export_summary(
+        selected_3d_polygons,
         planes_exported,
-        len(dropped_reasons),
         dropped_reasons,
+        non_polygon_reasons,
         incomplete_reasons,
         save_path,
         debug_report_lines()
@@ -686,13 +826,15 @@ def show_summary(save_path):
     vs.AlrtDialog(message)
 
 def main():
-    global collected, skipped, dropped_reasons, incomplete_reasons, g_export_stamp, g_surface_name
+    global collected, skipped, dropped_reasons, non_polygon_reasons, incomplete_reasons
+    global g_listener_height, g_export_stamp, g_surface_name
     global selected_total, selected_3d_polygons, skipped_total
     global triangles_built, triangles_exported, polygon_index, planes_exported
 
     collected = []
     skipped = []
     dropped_reasons = []
+    non_polygon_reasons = []
     incomplete_reasons = []
 
     selected_total = 0
@@ -706,25 +848,32 @@ def main():
 
     g_export_stamp = datetime.now().strftime('%H%M%S')
 
-    if not ask_listener_height():
-        return
-
-    vs.ForEachObject(count_selected_object, "(SEL=TRUE)")
+    handles = collect_visible_selection()
+    selected_total = len(handles)
     if selected_total == 0:
         vs.AlrtDialog('No objects selected.')
         return
 
-    default_name, polygon_count = propose_default_name()
+    default_name = default_name_for(handles)
+    polygon_count = 0
+    for handle in handles:
+        try:
+            if vs.GetTypeN(handle) == TYPE_3D_POLYGON:
+                polygon_count += 1
+        except:
+            pass
+
     folder = None
     if polygon_count > 0:
-        destination = ask_export_destination(default_name)
-        if destination is None:
+        options = ask_export_options(default_name)
+        if options is None:
             return
-        folder, g_surface_name = destination
+        g_listener_height, g_surface_name, folder = options
     else:
         g_surface_name = default_name
 
-    vs.ForEachObject(process_object, "(SEL=TRUE)")
+    for handle in handles:
+        process_object(handle)
 
     save_path = None
     if collected:
