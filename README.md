@@ -8,7 +8,7 @@
 1) Установка осуществляется путем вставки кода по следующему пути Tools -> Pluguins -> Pluguin Manager, вкладка Custom Pluguins ->Command, далее Edit Script, Language -> Python Script. Вставляем код и жмякаем оки.
    Папку экспорта больше не нужно создавать руками и не нужно прописывать в коде. Один диалог спрашивает Listening height, имя и папку. У папки есть поле и кнопка Browse (штатный GetFolder, и на Windows, и на macOS). Высота и папка запоминаются до следующего запуска. Отмена закрывает диалог: файла нет и окна с ошибкой нет.
    Если в папке или в имени файла есть кириллица или любые другие символы не из ASCII, по OK, до записи файла, появляется предупреждение: ArrayCalc, особенно на macOS, может не открыть такой файл. Можно поправить путь в том же диалоге или продолжить всё равно.
-   Тип плоскости в диалоге не выбирается. В ArrayCalc колонка Type — это атрибут PlaneType. Значение 1 это Listening, его и пишет экспорт. Obstacle и Structure в ArrayCalc есть, но проверенного кода .dbacv для них нет, поэтому угадывать их нельзя.
+   В том же диалоге выбирается тип плоскости: Listening, Obstacle или Structure. Для Listening высота слушателя активна и пишется в файл. Для Obstacle и Structure поле высоты гаснет: у этих плоскостей слушателей нет, и в файл пишется 0.01, как это делает сам ArrayCalc. Тип запоминается вместе с высотой и папкой. В ArrayCalc это проверено: Listening — PlaneType 1, Obstacle — 2, Structure — 4.
   Далее понадобится вытащить кнопку вызова скрипта в удобное место. Предлагаю: Tools -> Workspace -> Edit current Workspace. Слева в Commands можно вбить твое имя плагина. Справа раскрываем список, например Tools и переносим плагин в удобное место в списке. Как ты теперь догадался, после сохранения быстрый вызов срипта доступен прямо в выпадающем списке Tools. 
 
 3) Особенности экспортируемых объектов. Данная версия рассчитана на работу с 3D Polygon объектами ТОЛЬКО. Взял я это из своего опыта работы с вектором в подготовительном процессе для ArrayCalc. Обычно я брал 3d poly и обрисовывал нужные мне плоскости в ихначальной модели на новом слое/классе. Далее выгонял эти объекты в скетчап, ну и дальше сам знаешь. 
@@ -24,13 +24,24 @@
 
 The script opens one custom dialog (`CreateLayout` / `RunLayoutDialog`), the same API on macOS and Windows:
 
-- Listening height
+- Plane type: Listening, Obstacle, or Structure
+- Listening height, enabled only for Listening
 - Name, used as the file name and as each plane's `Name` in the `.dbacv`
 - Save folder, as a text field plus Browse (`GetFolder`)
 
-Cancel closes the dialog. Nothing is written and no error dialog is shown. OK checks the path for non-ASCII characters, including Cyrillic, before writing. The warning stays in front of the export dialog, so another folder or another name can be chosen without starting over. Continue anyway keeps the path. Height and folder are remembered with `GetSavedSetting` / `SetSavedSetting` (`VWArrayCalcExport`). The name is not remembered: a blank name still uses the object name when exactly one named 3D polygon is visible, otherwise `Plane_` plus the time.
+Changing the type runs in the dialog handler. Obstacle and Structure disable the height field; Listening enables it again. Those planes have no listeners, so the file gets `ListenerHeight="0.01"`, the value ArrayCalc itself writes for a non-listening plane. The height you typed is still remembered, so switching back to Listening restores it.
 
-There is no plane-type menu. ArrayCalc's Type column is `PlaneType`. `1` is Listening, which is what this exporter already writes and what an import of it displayed. Obstacle and Structure exist in ArrayCalc, but no checked `.dbacv` value is known for them (`2` and `4` are only inferred, and type 2 silently resets listener height). The dialog does not offer those choices.
+Cancel closes the dialog. Nothing is written and no error dialog is shown. OK checks the path for non-ASCII characters, including Cyrillic, before writing. The warning stays in front of the export dialog, so another folder or another name can be chosen without starting over. Continue anyway keeps the path. Height, folder, and plane type are remembered with `GetSavedSetting` / `SetSavedSetting` (`VWArrayCalcExport`). The name is not remembered: a blank name still uses the object name when exactly one named 3D polygon is visible, otherwise `Plane_` plus the time.
+
+ArrayCalc's Type column is the `PlaneType` attribute on every `RoomObject`:
+
+| Dialog | PlaneType | Status |
+| --- | --- | --- |
+| Listening | 1 | Verified in ArrayCalc. An import showed Type "Listening", and a custom listener height is kept. |
+| Obstacle | 2 | Verified in ArrayCalc. The Type column shows Obstacle, and the listener height is reset, which is expected because these planes have no listeners. |
+| Structure | 4 | Verified in ArrayCalc. The Type column shows Structure, and the listener height is reset for the same reason. |
+
+Code 3 is a real type whose name is still unknown, so it is not used.
 
 The closing count uses the visible selection, criteria `((VSEL=TRUE))`. `SEL=TRUE` also returns objects that stay selected inside groups and symbols while the Object Info palette does not show them. That is why a run of 20 visible polygons could report hundreds of dropped planes. The summary is now:
 
@@ -40,6 +51,6 @@ The closing count uses the visible selection, criteria `((VSEL=TRUE))`. `SEL=TRU
 
 A visible object that is not a 3D polygon is listed under "Not 3D polygons" and is not called a skipped plane. A selected group is not opened. A polygon that exported only some of its triangles counts as exported and is listed under Incomplete. `DEBUG_EXPORT = True` still appends the old counters.
 
-Inside the `.dbacv`, each triangle is still its own plane (`RoomObject`, `Shape="6"`, `PlaneType="1"`). The name is `{chosen name}_{polygon number}_{triangle number}`. The project title stays `d&b ArrayCalc Exchange`. Geometry and colors are unchanged.
+Inside the `.dbacv`, each triangle is still its own plane (`RoomObject`, `Shape="6"`). Every plane in the file gets the chosen `PlaneType`. The name is `{chosen name}_{polygon number}_{triangle number}`. The project title stays `d&b ArrayCalc Exchange`. Geometry and colors are unchanged.
 
 On macOS, `GetFolder` may return an HFS path (`Volume:Folder:`). The script converts that with `ConvertHSF2PosixPath` before writing. A path that already starts with `/` is left alone. A modern dialog text field only returns 255 characters, so Browse keeps the full path when the field shows only a prefix of it.
