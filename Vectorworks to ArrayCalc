@@ -2,6 +2,7 @@
 import vs
 import uuid
 import os
+import sys
 import math
 import random
 from datetime import datetime
@@ -17,26 +18,51 @@ DEFAULT_PRINT_COLOR = 4294945280
 
 TYPE_3D_POLYGON = 25
 UNIT_SCALE = 0.001
-EXPORT_DIR = r'C:\AC Exp'
 MAX_COORD = 1.0e12
 EPS_3D = 1e-9
 AREA_EPS = 1e-16
 
+# Detailed counters stay in the final dialog only when this is True.
+# The normal dialog is a short count of exported and dropped planes.
+DEBUG_EXPORT = False
+SUMMARY_REASON_LIMIT = 8
+FILENAME_LIMIT = 100
+
+# GetFolder: 0 means the user confirmed a folder, -1 means Cancel.
+FOLDER_OK = 0
+
+INVALID_FILENAME_CHARS = set('\\/:*?"<>|')
+WINDOWS_RESERVED_NAMES = {
+    'CON', 'PRN', 'AUX', 'NUL',
+    'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+    'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+}
+
+NAME_PROMPT = 'Name for the file and the planes in ArrayCalc'
+FOLDER_PROMPT = 'Choose a folder for the .dbacv export'
+
 collected = []
 skipped = []
+dropped_reasons = []
+incomplete_reasons = []
 
 g_listener_height = DEFAULT_LISTENER_HEIGHT
 g_export_stamp = ''
+g_surface_name = ''
 
 selected_total = 0
 selected_3d_polygons = 0
 skipped_total = 0
 triangles_built = 0
 triangles_exported = 0
+planes_exported = 0
 polygon_index = 0
 
 def fmt(v):
     return '{:.15g}'.format(v)
+
+def xml_attr(value):
+    return escape(str(value), {'"': '&quot;'})
 
 def sanitize_object_name(name):
     if name is None:
@@ -59,6 +85,55 @@ def sanitize_object_name(name):
 
     return out
 
+def sanitize_filename(name):
+    if name is None:
+        return ''
+
+    out = []
+    for ch in str(name):
+        if ord(ch) < 32 or ch in INVALID_FILENAME_CHARS:
+            out.append('_')
+        else:
+            out.append(ch)
+
+    text = ''.join(out).strip().strip('.')
+    if text in ('.', '..'):
+        return ''
+
+    if text.upper() in WINDOWS_RESERVED_NAMES:
+        text = text + '_'
+
+    if len(text) > FILENAME_LIMIT:
+        text = text[:FILENAME_LIMIT].rstrip(' .')
+
+    return text
+
+def contains_non_ascii(text):
+    if text is None:
+        return False
+    for ch in str(text):
+        if ord(ch) > 127:
+            return True
+    return False
+
+def raw_object_name(h):
+    try:
+        n = vs.GetName(h)
+    except:
+        return ''
+    if n is None:
+        return ''
+    text = str(n).strip()
+    if text.lower() in ('none', 'nil', '<none>'):
+        return ''
+    return text
+
+def short_reason(text):
+    text = str(text).replace('\r', ' ').replace('\n', ' ')
+    if len(text) > 180:
+        return text[:177] + '...'
+    return text
+
 def parse_height(text):
     try:
         t = text.strip().replace(',', '.')
@@ -70,12 +145,11 @@ def ensure_export_dir(path):
     if not os.path.isdir(path):
         os.makedirs(path)
 
-def build_export_path():
-    ensure_export_dir(EXPORT_DIR)
+def build_export_path(directory, base_name):
+    ensure_export_dir(directory)
 
-    base_name = 'Plane_{}'.format(g_export_stamp)
     file_name = base_name + '.dbacv'
-    full_path = os.path.join(EXPORT_DIR, file_name)
+    full_path = os.path.join(directory, file_name)
 
     if not os.path.exists(full_path):
         return full_path
@@ -83,10 +157,279 @@ def build_export_path():
     index = 1
     while True:
         file_name = '{}_{:03d}.dbacv'.format(base_name, index)
-        full_path = os.path.join(EXPORT_DIR, file_name)
+        full_path = os.path.join(directory, file_name)
         if not os.path.exists(full_path):
             return full_path
         index += 1
+
+def is_macintosh():
+    platform_name = sys.platform or ''
+    if platform_name.startswith('darwin') or platform_name.startswith('mac'):
+        return True
+    if platform_name.startswith('win'):
+        return False
+    try:
+        version = vs.GetVersion()
+    except:
+        return False
+    if isinstance(version, (tuple, list)) and len(version) >= 4:
+        try:
+            return int(version[3]) == 1
+        except:
+            return False
+    return False
+
+def to_python_folder(path):
+    # GetFolder returns a platform path. On macOS that is often an HFS path
+    # (Volume:Folder:), which Python cannot open. POSIX paths already start
+    # with '/' and must not be passed through ConvertHSF2PosixPath: that call
+    # rewrites them into a broken path.
+    if path is None:
+        return ''
+    text = str(path).strip()
+    if text == '':
+        return ''
+    if not is_macintosh():
+        return text
+    if text.startswith('/'):
+        return text
+    if ':' not in text:
+        return text
+    try:
+        converted = vs.ConvertHSF2PosixPath(text)
+    except:
+        return text
+    ok = False
+    posix = ''
+    if isinstance(converted, tuple) and len(converted) >= 2:
+        ok = bool(converted[0])
+        posix = converted[1]
+    elif isinstance(converted, str):
+        ok = True
+        posix = converted
+    if ok and posix and str(posix).startswith('/'):
+        return str(posix)
+    return text
+
+def dialog_was_cancelled():
+    try:
+        return bool(vs.DidCancel())
+    except:
+        return False
+
+def ask_string(prompt, default):
+    value = vs.StrDialog(prompt, default)
+    # DidCancel is the documented signal. None is what Cancel returned on the
+    # Vectorworks versions this script was originally run on. A blank field
+    # confirmed with OK is '', with DidCancel false, and means "use the default".
+    if value is None or dialog_was_cancelled():
+        return None
+    return value
+
+def unpack_folder_result(result):
+    if isinstance(result, tuple) and len(result) >= 2:
+        status = result[0]
+        folder = result[1]
+        if isinstance(status, bool):
+            return (FOLDER_OK if status else -1), folder
+        try:
+            return int(status), folder
+        except:
+            return FOLDER_OK, folder
+    if isinstance(result, str):
+        return FOLDER_OK, result
+    return -1, ''
+
+def ask_folder():
+    try:
+        result = vs.GetFolder(FOLDER_PROMPT)
+    except Exception as error:
+        vs.AlrtDialog('Could not open the folder dialog.\n{}'.format(error))
+        return None
+
+    status, folder = unpack_folder_result(result)
+    # Trust the integer. 0 is OK, including when a previous warning dialog
+    # left DidCancel true. Negative means the user cancelled.
+    if status < 0 or folder is None or str(folder).strip() == '':
+        return None
+    folder = to_python_folder(folder)
+    if folder == '':
+        return None
+    return folder
+
+def confirm_non_ascii_path(folder, file_name):
+    full_path = os.path.join(folder, file_name + '.dbacv')
+    folder_bad = contains_non_ascii(folder)
+    name_bad = contains_non_ascii(file_name)
+    if not folder_bad and not name_bad:
+        return 'ok'
+
+    change_name = ''
+    if folder_bad and name_bad:
+        question = 'This export path contains non-ASCII characters.'
+        advice = (
+            'The folder and the file name contain Cyrillic or other non-ASCII characters. '
+            'ArrayCalc can fail to open a file saved there, especially on macOS.\n\n'
+            '{}\n\n'
+            'Choose another folder, change the name, or continue anyway.'
+        ).format(full_path)
+        cancel_text = 'Choose another folder'
+        change_name = 'Change name'
+        retry = 'folder'
+    elif name_bad:
+        question = 'This file name contains non-ASCII characters.'
+        advice = (
+            'Cyrillic or other non-ASCII characters in the file name become part of the path. '
+            'ArrayCalc can fail to open that file, especially on macOS.\n\n'
+            '{}\n\n'
+            'Change the name, or continue anyway.'
+        ).format(full_path)
+        cancel_text = 'Change name'
+        retry = 'name'
+    else:
+        question = 'This folder path contains non-ASCII characters.'
+        advice = (
+            'Cyrillic or other non-ASCII characters in the path can prevent ArrayCalc from opening the file, especially on macOS.\n\n'
+            '{}\n\n'
+            'Choose another folder, or continue anyway.'
+        ).format(full_path)
+        cancel_text = 'Choose another folder'
+        retry = 'folder'
+
+    try:
+        # defaultButton 0 makes the safe choice (pick again) the default.
+        # 1 = Continue anyway, 0 = the safe retry, 2 = Change name.
+        result = vs.AlertQuestion(
+            question,
+            advice,
+            0,
+            'Continue anyway',
+            cancel_text,
+            change_name,
+            ''
+        )
+    except:
+        try:
+            if name_bad and not folder_bad:
+                question_text = question + '\n\nChange the name instead of using this one?'
+            else:
+                question_text = question + '\n\nChoose another folder?'
+            choose_other = vs.YNDialog(question_text)
+        except:
+            vs.AlrtDialog(question + '\n\n' + advice)
+            return 'continue'
+        if choose_other:
+            return retry
+        return 'continue'
+
+    if result == 1:
+        return 'continue'
+    if result == 2 and name_bad:
+        return 'name'
+    return retry
+
+def ask_surface_name(default_name):
+    value = ask_string(NAME_PROMPT, default_name)
+    if value is None:
+        return None
+    chosen = sanitize_filename(value.strip())
+    if chosen == '':
+        chosen = sanitize_filename(default_name)
+    if chosen == '':
+        chosen = 'Plane_{}'.format(g_export_stamp)
+    return chosen
+
+def ask_export_destination(default_name):
+    name = ask_surface_name(default_name)
+    if name is None:
+        return None
+
+    folder = None
+    while True:
+        if folder is None:
+            folder = ask_folder()
+            if folder is None:
+                return None
+        action = confirm_non_ascii_path(folder, name)
+        if action in ('ok', 'continue'):
+            return folder, name
+        if action == 'name':
+            renamed = ask_surface_name(name)
+            if renamed is None:
+                return None
+            name = renamed
+            continue
+        folder = None
+
+def propose_default_name():
+    names = []
+
+    def _collect(h):
+        if vs.GetTypeN(h) == TYPE_3D_POLYGON:
+            names.append(raw_object_name(h))
+
+    vs.ForEachObject(_collect, "(SEL=TRUE)")
+
+    if len(names) == 1:
+        sanitized = sanitize_filename(names[0])
+        if sanitized:
+            return sanitized, 1
+
+    return 'Plane_{}'.format(g_export_stamp), len(names)
+
+def format_export_summary(planes_ok, planes_dropped, dropped, incomplete, save_path, debug_lines):
+    if planes_ok:
+        lines = ['Export complete.']
+    else:
+        lines = ['Nothing exported.']
+
+    lines.append('Planes exported: {}'.format(planes_ok))
+    lines.append('Planes dropped: {}'.format(planes_dropped))
+    if save_path:
+        lines.append('File: {}'.format(save_path))
+    if incomplete:
+        lines.append('Planes missing triangles: {}'.format(len(incomplete)))
+
+    if dropped:
+        lines.append('')
+        lines.append('Dropped:')
+        shown = [short_reason(reason) for reason in dropped[:SUMMARY_REASON_LIMIT]]
+        lines.extend(shown)
+        extra = len(dropped) - len(shown)
+        if extra > 0:
+            lines.append('... and {} more'.format(extra))
+
+    if incomplete:
+        lines.append('')
+        lines.append('Incomplete:')
+        shown = [short_reason(reason) for reason in incomplete[:SUMMARY_REASON_LIMIT]]
+        lines.extend(shown)
+        extra = len(incomplete) - len(shown)
+        if extra > 0:
+            lines.append('... and {} more'.format(extra))
+
+    if DEBUG_EXPORT and debug_lines:
+        lines.append('')
+        lines.append('Debug:')
+        lines.extend(debug_lines)
+
+    return '\n'.join(lines)
+
+def debug_report_lines():
+    lines = [
+        'Selected objects: {}'.format(selected_total),
+        '3D polygons: {}'.format(selected_3d_polygons),
+        'Skipped objects: {}'.format(skipped_total),
+        'Triangles built: {}'.format(triangles_built),
+        'Triangles exported: {}'.format(len(collected)),
+        'Listening Height: {}'.format(g_listener_height),
+        'Export stamp: {}'.format(g_export_stamp),
+        'Surface name: {}'.format(g_surface_name),
+    ]
+    if skipped:
+        lines.append('Skipped:')
+        lines.extend(skipped[:20])
+    return lines
 
 def map_point_vw_to_ac(x, y, z):
     return (x * UNIT_SCALE, y * UNIT_SCALE, z * UNIT_SCALE)
@@ -202,7 +545,7 @@ def triangle_to_xml(name, tri, color_value, order_index):
             <P3 x="{p3x}" y="{p3y}" z="{p3z}"/>
         </RoomObject>'''.format(
         plane_type=PLANE_TYPE,
-        name=escape(name),
+        name=xml_attr(name),
         lh=fmt(g_listener_height),
         color=color_value,
         pcolor=DEFAULT_PRINT_COLOR,
@@ -244,7 +587,7 @@ def build_dbacv(triangles):
 '''.format(
         date=vs.Date(2, 0),
         author=escape(AUTHOR_NAME),
-        comments=escape(COMMENTS + ' | Export stamp: ' + g_export_stamp),
+        comments=escape(COMMENTS + ' | Name: ' + g_surface_name + ' | Export stamp: ' + g_export_stamp),
         room_objects='\n'.join(room_objects)
     )
 
@@ -260,7 +603,7 @@ def write_text_file(path, content):
 def ask_listener_height():
     global g_listener_height
 
-    value = vs.StrDialog('Listening Height', str(DEFAULT_LISTENER_HEIGHT))
+    value = ask_string('Listening Height', str(DEFAULT_LISTENER_HEIGHT))
     if value is None:
         return False
 
@@ -275,24 +618,31 @@ def count_selected_object(h):
     selected_total += 1
 
 def process_object(h):
-    global selected_3d_polygons, skipped_total, triangles_built, polygon_index, g_export_stamp
+    global selected_3d_polygons, skipped_total, triangles_built, polygon_index, planes_exported
 
     if vs.GetTypeN(h) != TYPE_3D_POLYGON:
-        skipped.append('{}: not 3D Polygon'.format(get_name(h)))
+        reason = '{}: not 3D Polygon'.format(get_name(h))
+        skipped.append(reason)
+        dropped_reasons.append(reason)
         skipped_total += 1
         return
 
     selected_3d_polygons += 1
     polygon_index += 1
 
-    source_name = '{}_{}'.format(g_export_stamp, polygon_index)
+    # ArrayCalc lists each triangle under RoomObject Name. The old value was the
+    # export time. The name chosen in the dialog replaces that time. The polygon
+    # and triangle indexes stay so each triangle is still its own plane.
+    source_name = '{}_{}'.format(g_surface_name, polygon_index)
     polygon_color = random_argb_color()
 
     raw_pts = get_points_3dpoly_raw(h)
     pts = clean_points_minimal(raw_pts)
 
     if len(pts) < 3:
-        skipped.append('{}: less than 3 valid vertices'.format(source_name))
+        reason = '{}: less than 3 valid vertices'.format(source_name)
+        skipped.append(reason)
+        dropped_reasons.append(reason)
         skipped_total += 1
         return
 
@@ -300,12 +650,18 @@ def process_object(h):
     tris = triangulate_fan_3d(pts)
 
     if len(tris) == 0:
-        skipped.append('{}: triangulation failed (0 of {})'.format(source_name, expected))
+        reason = '{}: triangulation failed (0 of {})'.format(source_name, expected)
+        skipped.append(reason)
+        dropped_reasons.append(reason)
         skipped_total += 1
         return
 
+    planes_exported += 1
+
     if len(tris) != expected:
-        skipped.append('{}: triangulation partial ({} of {})'.format(source_name, len(tris), expected))
+        reason = '{}: triangulation partial ({} of {})'.format(source_name, len(tris), expected)
+        skipped.append(reason)
+        incomplete_reasons.append(reason)
 
     triangles_built += len(tris)
 
@@ -318,20 +674,35 @@ def process_object(h):
             'color': polygon_color
         })
 
+def show_summary(save_path):
+    message = format_export_summary(
+        planes_exported,
+        len(dropped_reasons),
+        dropped_reasons,
+        incomplete_reasons,
+        save_path,
+        debug_report_lines()
+    )
+    vs.AlrtDialog(message)
+
 def main():
-    global collected, skipped, g_export_stamp
+    global collected, skipped, dropped_reasons, incomplete_reasons, g_export_stamp, g_surface_name
     global selected_total, selected_3d_polygons, skipped_total
-    global triangles_built, triangles_exported, polygon_index
+    global triangles_built, triangles_exported, polygon_index, planes_exported
 
     collected = []
     skipped = []
+    dropped_reasons = []
+    incomplete_reasons = []
 
     selected_total = 0
     selected_3d_polygons = 0
     skipped_total = 0
     triangles_built = 0
     triangles_exported = 0
+    planes_exported = 0
     polygon_index = 0
+    g_surface_name = ''
 
     g_export_stamp = datetime.now().strftime('%H%M%S')
 
@@ -339,43 +710,33 @@ def main():
         return
 
     vs.ForEachObject(count_selected_object, "(SEL=TRUE)")
-    vs.ForEachObject(process_object, "(SEL=TRUE)")
-
     if selected_total == 0:
         vs.AlrtDialog('No objects selected.')
         return
 
-    if len(collected) == 0:
-        msg = 'No data to export.'
-        msg += '\nSelected objects: {}'.format(selected_total)
-        msg += '\n3D polygons: {}'.format(selected_3d_polygons)
-        msg += '\nSkipped objects: {}'.format(skipped_total)
-        msg += '\nTriangles built: {}'.format(triangles_built)
-        msg += '\nTriangles exported: 0'
-        if skipped:
-            msg += '\n\nSkipped:\n' + '\n'.join(skipped[:20])
-        vs.AlrtDialog(msg)
-        return
+    default_name, polygon_count = propose_default_name()
+    folder = None
+    if polygon_count > 0:
+        destination = ask_export_destination(default_name)
+        if destination is None:
+            return
+        folder, g_surface_name = destination
+    else:
+        g_surface_name = default_name
 
-    save_path = build_export_path()
-    xml = build_dbacv(collected)
-    write_text_file(save_path, xml)
+    vs.ForEachObject(process_object, "(SEL=TRUE)")
+
+    save_path = None
+    if collected:
+        try:
+            save_path = build_export_path(folder, g_surface_name)
+            xml = build_dbacv(collected)
+            write_text_file(save_path, xml)
+        except (OSError, UnicodeError) as error:
+            vs.AlrtDialog('Could not write the export file.\n{}'.format(error))
+            return
 
     triangles_exported = len(collected)
-
-    msg = 'Export complete.'
-    msg += '\nFile: {}'.format(save_path)
-    msg += '\nSelected objects: {}'.format(selected_total)
-    msg += '\n3D polygons: {}'.format(selected_3d_polygons)
-    msg += '\nSkipped objects: {}'.format(skipped_total)
-    msg += '\nTriangles built: {}'.format(triangles_built)
-    msg += '\nTriangles exported: {}'.format(triangles_exported)
-    msg += '\nListening Height: {}'.format(g_listener_height)
-    msg += '\nExport stamp: {}'.format(g_export_stamp)
-
-    if skipped:
-        msg += '\n\nSkipped:\n' + '\n'.join(skipped[:20])
-
-    vs.AlrtDialog(msg)
+    show_summary(save_path)
 
 main()
